@@ -1,0 +1,23 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuite name="dev.portfolio.inventory.InventoryIntegrationTest" time="20.07" tests="20" errors="0" skipped="0" failures="0" flakes="0">
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="confirmAndCancelRaceHasExactlyOneTerminalWinner" time="13.158" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="confirmsAndDoesNotReturnStock" time="0.176" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="concurrentReplayConsumesOneHold" time="0.095" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="stockLookupDistinguishesInvalidFromUnknownSku" time="0.031" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="repeatedCancellationReturnsStockOnlyOnce" time="0.123" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="twelveConcurrentRequestsCannotOversellFiveItems" time="0.119" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="failedStockReturnRollsBackStateToo" time="0.111" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="expiryAtDeadlineWinsAgainstLateConfirmAndCommits" time="0.104" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="strictJsonRejectsAmbiguousRequests" time="0.099" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="repeatKeyReturnsSameJobAndRejectsChangedInput" time="0.102" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="failedReservationInsertRestoresStockAndLeavesTheKeyFree" time="0.043" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="failedCreateDoesNotBindKeyAndCancellationDoesNotReopenIt" time="0.114" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="sameKeyAcrossSkusDoesNotLoseStockOnRollback" time="0.056" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="shortenedUuidCannotReadOrChangeAnExistingReservation" time="0.145" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="nonTextSkuCannotReserveANumericOrBooleanNamedProduct" time="0.179" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="malformedAndMissingInputsHaveStableErrors" time="0.157" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="postgresSettingsFailClosed" time="0.012" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="firstResponseAndReplayShareMicrosecondDeadline" time="0.059" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="overlappingSweepsReleaseOnlyOnce" time="0.075" />
+  <testcase classname="dev.portfolio.inventory.InventoryIntegrationTest" name="sweepHasBoundedBatchAndDrainsRemainder" time="0.32" />
+</testsuite>

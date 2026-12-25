@@ -1,0 +1,18 @@
+/target/
+/data/
+/.m2/
+/.tooling/
+/.idea/
+*.iml
+.env
+.env.*
+*.log
+__pycache__/
+*.pyc
+
+# Local overrides and H2 files outside the default data directory
+*.env
+*.mv.db
+*.trace.db
+*.lock.db
+*.temp.db
