@@ -22,7 +22,7 @@ class InventoryController {
     record Hold(JsonNode sku, Integer quantity, Integer ttlSeconds) {}
 
     private static boolean validSku(String sku) {
-        return sku != null && sku.matches("[A-Za-z0-9._-]{1,64}");
+        return sku != null && !sku.equals(".") && !sku.equals("..") && sku.matches("[A-Za-z0-9._-]{1,64}");
     }
 
     private static UUID reservationId(String value) {

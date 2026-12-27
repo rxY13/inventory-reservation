@@ -14,3 +14,10 @@ jobs:
           cache: maven
       - run: mvn -B verify
       - run: python3 -X utf8 scripts/demo.py --jar target/inventory-reservation-2.0.0.jar
+      - name: Exercise two JVMs against a disposable PostgreSQL 17 cluster
+        run: |
+          if [ ! -x /usr/lib/postgresql/17/bin/initdb ]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-17 postgresql-client-17
+          fi
+          python3 -X utf8 scripts/postgres_demo.py --pg-bin /usr/lib/postgresql/17/bin

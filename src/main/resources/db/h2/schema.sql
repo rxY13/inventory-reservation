@@ -11,4 +11,5 @@ CREATE TABLE IF NOT EXISTS reservation (
     state VARCHAR(12) NOT NULL CHECK (state IN ('HELD','CONFIRMED','CANCELLED','EXPIRED')),
     expires_at TIMESTAMP(6) WITH TIME ZONE NOT NULL
 );
-CREATE INDEX IF NOT EXISTS reservation_due ON reservation (state, expires_at);
+CREATE INDEX IF NOT EXISTS reservation_due_v2 ON reservation (state, expires_at, id);
+DROP INDEX IF EXISTS reservation_due;

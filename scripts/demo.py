@@ -115,14 +115,14 @@ def server(jar, work, name="h2", db_env=None):
     base = f"http://127.0.0.1:{port}"
     env = isolated_env()
     profile = "postgres" if db_env else "h2"
-    command = ["java", "-jar", str(jar), "--server.address=127.0.0.1", f"--server.port={port}",
+    command = ["java", "-jar", str(jar), "--inventory.demo.stdin=true", "--server.address=127.0.0.1", f"--server.port={port}",
                f"--spring.profiles.active={profile}", "--spring.config.location=classpath:/"]
     if db_env:
         env.update(db_env)
         command.append("--inventory.sweep.ms=250")
     logfile = work / (name + ".log")
     with logfile.open("wb") as log:
-        proc = subprocess.Popen(command, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
         try:
             try:
                 ready(base, proc)
@@ -135,8 +135,7 @@ def server(jar, work, name="h2", db_env=None):
             yield base
             check(proc.poll() is None, "Java 提前退出。")
         finally:
-            if proc.poll() is None:
-                proc.terminate()
+            proc.stdin.close()
             try:
                 proc.wait(timeout=12)
             except subprocess.TimeoutExpired:

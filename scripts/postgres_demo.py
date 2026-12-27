@@ -80,7 +80,12 @@ def compete(db, bases, first_pool, keys, qty):
     with ThreadPoolExecutor(max_workers=2) as pool:
         with db.locked(LOCK_STOCK):
             jobs = [pool.submit(create, base, key, qty) for base, key in zip(bases, keys)]
-            waiters(db, "SELECT sku FROM stock WHERE sku=", 2, first_pool)
+            if keys[0] == keys[1]:
+                stock_wait = waiters(db, "SELECT sku FROM stock WHERE sku=", 1)
+                key_wait = waiters(db, "pg_advisory_xact_lock", 1)
+                check(len((stock_wait | key_wait) & first_pool) == 1, "expected two pools")
+            else:
+                waiters(db, "SELECT sku FROM stock WHERE sku=", 2, first_pool)
         return [job.result() for job in jobs]
 
 
@@ -93,8 +98,80 @@ def observe_scans(db, first_pool):
           lambda idle: ids <= idle, "等待两个扫描事务结束")
 
 
+def extra_checks(db, a, b):
+    def other(key, sku, qty):
+        return request(b, "/api/reservations", key=key,
+                       body={"sku": sku, "quantity": qty, "ttlSeconds": 180})
+
+    # This fixture runs only inside temporary_database, before the original scenarios.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for sku in ("pen", "missing"):
+            key = "cross-" + sku
+            with db.locked(LOCK_STOCK):
+                first = pool.submit(create, a, key, 1)
+                waiters(db, "SELECT sku FROM stock WHERE sku=", 1)
+                second = pool.submit(other, key, sku, 6)
+                waiters(db, "pg_advisory_xact_lock", 1)
+            rid = expect(first.result(), 201)["id"]
+            expect(second.result(), 409, code="IDEMPOTENCY_KEY_REUSED")
+            expect(act(a, rid, "cancel"), 200)
+        with db.locked(LOCK_STOCK):
+            blocked = pool.submit(create, a, "busy", 1)
+            waiters(db, "SELECT sku FROM stock WHERE sku=", 1)
+            expect(request(b, "/api/stock/pen"), 200, available=5)
+            rid = expect(other("free", "pen", 1), 201)["id"]
+            expect(act(b, rid, "cancel"), 200)
+            expect(blocked.result(), 503, code="DATABASE_BUSY")
+    check(stock(a) == 5, "cross-SKU stock mismatch")
+    db.sql("DELETE FROM reservation WHERE request_key IN ('cross-pen','cross-missing','free')")
+    db.sql("""BEGIN;
+        UPDATE stock SET available=0 WHERE sku='pen';
+        INSERT INTO reservation SELECT gen_random_uuid(), 'batch-'||i, 'pen', 1, 1, 'HELD',
+        clock_timestamp()-interval '1 second' FROM generate_series(1,100) i;
+        COMMIT;""")
+    until(lambda: db.sql("SELECT available FROM stock WHERE sku='pen'"), lambda n: n == "100", "batch")
+    check(db.sql("SELECT count(*) FROM reservation WHERE state='EXPIRED'") == "100", "batch count")
+    db.sql("DELETE FROM reservation WHERE request_key LIKE 'batch-%'; UPDATE stock SET available=5 WHERE sku='pen'")
+
+
+def snapshot_checks(db, base, rid, state):
+    with db.locked("SELECT id FROM reservation WHERE request_key='repeat' FOR UPDATE"):
+        for read in (lambda: request(base, "/api/reservations/" + rid), lambda: create(base, "repeat", 4)):
+            start = time.monotonic()
+            expect(read(), 200, id=rid, state=state)
+            elapsed = time.monotonic() - start
+            check(elapsed < 0.1, f"locked {state} snapshot took {elapsed}s")
+
+
+def deadline_races(db, a, b):
+    # Commit the deadline only once all four HTTP calls and a real sweep are waiting.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for i in range(50):
+            key = f"race-{i}"
+            rid = expect(create(a, key, 1), 201)["id"]
+            with db.locked("LOCK TABLE reservation IN ACCESS EXCLUSIVE MODE; "
+                           f"UPDATE reservation SET expires_at=clock_timestamp() WHERE id='{rid}'", commit=True):
+                confirm = pool.submit(act, a, rid, "confirm")
+                cancel = pool.submit(act, b, rid, "cancel")
+                read = pool.submit(request, a, "/api/reservations/" + rid)
+                replay = pool.submit(create, b, key, 1)
+                waiters(db, "SELECT r.*", 4)
+                until(lambda: sessions(db, "wait_event_type='Lock' AND query ILIKE '%FOR UPDATE SKIP LOCKED%'"),
+                      bool, "scheduled expiry")
+            for action in (confirm, cancel):
+                expect(action.result(), 409, code="RESERVATION_EXPIRED")
+            for lookup in (read, replay):
+                expect(lookup.result(), 200, id=rid, state="EXPIRED")
+            check(stock(b) == 5 and db.sql("SELECT count(*) FROM reservation WHERE state='EXPIRED'") == str(i+1),
+                  f"deadline race {i}: inconsistent state or stock")
+    db.sql("DELETE FROM reservation WHERE request_key LIKE 'race-%'")
+    print("50 rounds of concurrent expiry, confirm, cancel, read and replay passed.", flush=True)
+
+
 def scenarios(db, bases, first_pool):
     a, b = bases
+    extra_checks(db, a, b)
+    deadline_races(db, a, b)
     rows = {}
     verify(db, bases, 5, rows)
     same = compete(db, bases, first_pool, ("repeat", "repeat"), 4)
@@ -103,6 +180,7 @@ def scenarios(db, bases, first_pool):
     held = expect(next(r for r in same if r[0] == 201), 201, state="HELD", quantity=4)
     rid = held["id"]
     rows["repeat"] = (rid, 4, "HELD")
+    snapshot_checks(db, b, rid, "HELD")
     for base in bases:
         expect(create(base, "repeat", 4), 200, id=rid, state="HELD")
     expect(create(b, "repeat", 3), 409, code="IDEMPOTENCY_KEY_REUSED")
@@ -127,6 +205,7 @@ def scenarios(db, bases, first_pool):
         expect(act(base, winner, "cancel"), 200, state="CANCELLED")
     expect(act(b, rid, "cancel"), 409, code="RESERVATION_CONFIRMED")
     rows["repeat"] = (rid, 4, "CONFIRMED")
+    snapshot_checks(db, b, rid, "CONFIRMED")
     rows[keys[idx]] = (winner, 1, "CANCELLED")
     verify(db, bases, 1, rows)
     print("3. A/B 重复确认和取消各 200/200，已确认再取消 409。SQL 已确认 4 件、取消 1 件，可售 0 → 1。", flush=True)
@@ -135,7 +214,14 @@ def scenarios(db, bases, first_pool):
     rows["timeout"] = (timed, 1, "HELD")
     verify(db, bases, 0, rows)
     with db.locked(LOCK_STOCK):
-        waiters(db, "UPDATE stock SET available=available+", 1)
+        db.sql("""BEGIN;
+            UPDATE stock SET available=4 WHERE sku='pen';
+            INSERT INTO reservation SELECT gen_random_uuid(), 'peer', 'pen', 1, 1, 'HELD',
+                expires_at+interval '1 millisecond' FROM reservation WHERE request_key='timeout';
+            COMMIT;""")
+        until(lambda: db.sql("SELECT state FROM reservation WHERE request_key='peer'"),
+              lambda state: state == "EXPIRED", "independent SKU expiry")
+        expect(request(b, "/api/stock/pen"), 200, available=5)
         verify(db, bases, 0, rows)
     until(lambda: stock(b), lambda n: n == 1, "定时归还")
     rows["timeout"] = (timed, 1, "EXPIRED")
@@ -146,7 +232,7 @@ def scenarios(db, bases, first_pool):
     expect(act(a, timed, "confirm"), 409, code="RESERVATION_EXPIRED")
     expect(act(b, timed, "cancel"), 409, code="RESERVATION_EXPIRED")
     verify(db, bases, 1, rows)
-    print("4. TTL 3 秒，归还等锁时可售 0。放行后 SQL 仅 1 笔 EXPIRED，可售 1。"
+    print("4. TTL 3 秒，跳过锁定商品时可售 0。放行后 SQL 仅 1 笔 EXPIRED，可售 1。"
           "再观察 2 轮 × 2 个扫描事务，库存仍为 1。迟到确认和取消均 409。", flush=True)
     return rows
 

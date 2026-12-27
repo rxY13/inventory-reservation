@@ -33,13 +33,13 @@ Linux 使用下面的命令。
 python3 -X utf8 run_demo.py inventory
 ```
 
-Windows PowerShell 示例（Windows 未实测，只有 `py` 时用 `py -3` 替换 `python`）。
+Windows PowerShell 示例（只有 `py` 时用 `py -3` 替换 `python`）。
 
 ```powershell
 python -X utf8 .\run_demo.py inventory
 ```
 
-总脚本执行 `mvn -B clean verify`，随后启动真实 JAR，先发送请求再主动断开连接。脚本用同一个提交键重试，等定时器释放，然后重启 JAR。看到 **20 项测试通过、库存 5 → 4 → 5、重启后仍能读到 EXPIRED** 即完成。临时目录随后清理。
+总脚本执行 `mvn -B clean verify`，随后启动真实 JAR，先发送请求再主动断开连接。脚本用同一个提交键重试，等定时器释放，然后重启 JAR。看到 **26 项测试通过、库存 5 → 4 → 5、重启后仍能读到 EXPIRED** 即完成。临时目录随后清理。
 
 ### 复现双实例竞争 · PostgreSQL
 
@@ -107,7 +107,7 @@ curl -i http://127.0.0.1:8081/api/reservations \
 | `POST /api/reservations/{id}/confirm` | 首次及重复确认返回 200，库存不再扣减 | 已取消或过期返回 409 |
 | `POST /api/reservations/{id}/cancel` | 首次及重复取消返回 200，只归还一次 | 已确认或过期返回 409 |
 
-路径中的预占 ID 使用完整的 8-4-4-4-12 位十六进制 UUID，拒绝缩写。创建时 `sku` 必须是 JSON 字符串。`Idempotency-Key` 和 `sku` 限 1–64 位英文字母、数字或 `._-`。`quantity` 为 1–10000 的整数，`ttlSeconds` 为 1–3600 秒的整数。进入控制器的非法商品编码返回 400，格式正确但找不到的商品返回 404。库存不足的响应体为 `{"code":"INSUFFICIENT_STOCK"}`，对已成功创建的键更改商品、数量或时长为 `{"code":"IDEMPOTENCY_KEY_REUSED"}`。
+路径中的预占 ID 使用完整的 8-4-4-4-12 位十六进制 UUID，拒绝缩写。创建时 `sku` 必须是 JSON 字符串。`Idempotency-Key` 和 `sku` 限 1–64 位英文字母、数字或 `._-`，其中商品编码禁止单独使用一个或两个点。`quantity` 为 1–10000 的整数，`ttlSeconds` 为 1–3600 秒的整数。进入控制器的非法商品编码返回 400，格式正确但找不到的商品返回 404。库存不足的响应体为 `{"code":"INSUFFICIENT_STOCK"}`，对已成功创建的键更改商品、数量或时长为 `{"code":"IDEMPOTENCY_KEY_REUSED"}`。
 
 ## 库存为什么不会多扣或多还
 
@@ -117,8 +117,8 @@ curl -i http://127.0.0.1:8081/api/reservations \
 初始数量 = 当前可售量 + HELD 的数量之和 + CONFIRMED 的数量之和
 ```
 
-1. **同一商品的并发扣减。** [InventoryService.reserve](src/main/java/dev/portfolio/inventory/InventoryService.java) 先查提交键，再用 `SELECT … FOR UPDATE` 锁商品行。等待期间另一个请求可能已经成功，所以拿锁后还要再查一次键。扣减使用下面的条件更新，影响 0 行就返回库存不足。扣减与插入预占在同一事务内。
-2. **跨商品的同键冲突。** 两个请求可能分别锁住不同商品。`request_key` 唯一约束提供最后一道检查。插入遇到重复键时，先让失败事务回滚扣减，再在事务外查胜者、比对参数。创建被拒绝或事务回滚时不占用键，成功的键不会因取消或到期而被删除。
+1. **并发扣减。** [InventoryService.reserve](src/main/java/dev/portfolio/inventory/InventoryService.java) 先按提交键读快照。未命中时先按键加锁并复查，仍未命中才锁定商品。条件扣减影响 0 行时返回库存不足。扣减和插入预占在同一事务内。
+2. **跨商品同键。** H2 在单 JVM 内用分段锁覆盖事务提交，PostgreSQL 用事务级咨询锁协调多个进程。等待者先比对已提交的参数，再决定是否需要检查库存。唯一约束兜底，重复插入回滚后再读取胜者。创建失败不占用键，取消或过期也不会删除成功的键。
 3. **确认、取消和过期。** 先锁预占记录再判断状态和到期时间。只有 `HELD` 能转入终态，归还库存和修改状态一起提交。迟到确认会在归还提交后才返回 409，避免异常把已完成的归还一起回滚。
 
 ```sql
@@ -129,23 +129,25 @@ WHERE sku = ? AND available >= ?;
 
 ## H2 与 PostgreSQL 的差别
 
+PostgreSQL 连接可用 `inventory.pg.host`、`inventory.pg.database`、`inventory.pg.user` 配置。锁等待上限 3 秒，语句上限 5 秒，套接字读取上限 12 秒。锁争用超时返回 `503 DATABASE_BUSY`，可保留原键和参数重试。
+
 | 机制 | H2 | PostgreSQL |
 | --- | --- | --- |
 | 初始化 | [建表及种子 SQL](src/main/resources/db/h2) | [Flyway V1 建表和示例数据，V2 为 HELD 建部分索引](src/main/resources/db/migration)，历史表记录版本与校验值 |
-| 时间 | Java UTC 时钟，测试可手动推进 | 预占详情、确认与取消在拿锁后读取 `clock_timestamp()`，后台扫描按 `statement_timestamp()` 选取到期项 |
-| 超时任务 | 先查候选 ID，再逐条加锁复查 | 每笔短事务通过 `FOR UPDATE SKIP LOCKED` 选一条并完成归还，其他实例可继续处理未锁定记录 |
+| 时间 | Java UTC 时钟，测试可手动推进 | 查询顺带比较 `clock_timestamp()`，仅到期的 HELD 读请求加锁复查。确认与取消在拿锁后判定截止时间 |
+| 超时任务 | 逐条复查，单笔锁超时后继续 | 批量锁定到期预占，按商品排序加锁，两处都用 `SKIP LOCKED`。按商品汇总后在同一事务归还，瞬时失败时逐条重试 |
 | 本次证据 | 单实例、可控时钟和真实 JAR 重启 | 两个 JVM、同一数据库、真实 HTTP 及 SQL 核对 |
 
 [定时任务](src/main/java/dev/portfolio/inventory/ExpiryWorker.java) 每轮最多处理 100 笔。默认间隔 1 秒，PostgreSQL 演示中为 250 毫秒。库存接口只查可售量，截止时间到实际归还之间可能有短暂延迟。跳过行锁能减少等待，热点商品写入仍会串行，长时间被锁的记录也可能延后处理。
 
 ## 如何核对与排障
 
-- [20 项测试明细](evidence/H2.md) · [JUnit XML](evidence/junit.xml) · [双实例复现与 SQL 断言](evidence/POSTGRES.md)
+- [基线版本 20 项测试明细](evidence/H2.md) · [JUnit XML](evidence/junit.xml) · [双实例复现与 SQL 断言](evidence/POSTGRES.md)
 - [默认端口和错误响应检查](evidence/RELEASE.md) · [依赖与许可核对](evidence/DEPENDENCIES.md) · [第一轮修复记录](evidence/AUDIT-1.md)
 - [接口代码](src/main/java/dev/portfolio/inventory/InventoryController.java) · [集成测试](src/test/java/dev/portfolio/inventory/InventoryIntegrationTest.java) · [双实例脚本](scripts/postgres_demo.py)
 - 启动失败时，先检查 `javac -version` 与 `mvn -v` 使用的 JDK。可给总脚本加 `--java-home` 和 `--maven`，分别指向 JDK 目录和 Maven 可执行文件。PostgreSQL 缺工具时用 `--pg-bin` 指定完整安装目录下的 `bin`。
 - 手动服务的 8081 端口被占用时，在 JAR 命令末尾加 `--server.port=18081`，并同步修改请求地址。自动脚本会另选端口。
 
-**适用范围**　只用于本机练习，没有鉴权、支付、跨服务订单事务、死锁自动重试或生产监控。请勿对外开放。已验证 Linux 环境中的应用重启，未验证 Windows、数据库崩溃恢复、故障切换、跨主机部署或生产负载。[面试说明](INTERVIEW.md) 解释如何从测试结果谈到这些限制。
+**适用范围**　只用于本机练习，没有鉴权、支付、跨服务订单事务、死锁自动重试或生产监控。请勿对外开放。历史记录覆盖 Linux，本次在 Windows 上验证应用重启。未验证数据库崩溃恢复、故障切换、跨主机部署或生产负载。[面试说明](INTERVIEW.md) 解释如何从测试结果谈到这些限制。
 
 本仓库暂未指定项目源码许可证。第三方依赖的许可见[核对记录](evidence/DEPENDENCIES.md)。

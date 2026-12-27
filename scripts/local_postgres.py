@@ -47,9 +47,10 @@ class LocalDatabase:
         return result.stdout.strip()
 
     @contextmanager
-    def locked(self, sql):
+    def locked(self, sql, *, commit=False):
         """Hold a test lock while the caller sends HTTP requests and inspects waiters."""
         proc = subprocess.Popen(**self.client(), stdin=subprocess.PIPE)
+        finish = "ROLLBACK"
         try:
             proc.stdin.write("BEGIN; SET LOCAL lock_timeout='5s'; "
                              "SET LOCAL idle_in_transaction_session_timeout='30s';\n"
@@ -61,9 +62,11 @@ class LocalDatabase:
             else:
                 raise RuntimeError("测试锁获取失败。" + proc.stderr.read())
             yield
+            if commit:
+                finish = "COMMIT"
         finally:
             try:
-                _, error = proc.communicate("ROLLBACK;\n", timeout=8)
+                _, error = proc.communicate(f"{finish};\n", timeout=8)
                 check(proc.returncode == 0, "测试锁会话提前退出。" + error)
             except subprocess.TimeoutExpired:
                 proc.kill()

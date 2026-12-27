@@ -82,10 +82,13 @@ class InventoryIntegrationTest {
         assertThat(stock()).isZero();
     }
 
-    @Test void sameKeyAcrossSkusDoesNotLoseStockOnRollback() throws Exception {
+    @Test void sameKeyAcrossSkusDeductsOnlyFromWinner() throws Exception {
         db.update("INSERT INTO stock (sku,available) VALUES ('pen',5)");
         var results = race(2, n -> hold("global", n == 0 ? "notebook" : "pen", 2, 60));
         assertThat(results.stream().map(r -> r.getStatusCode().value())).containsExactlyInAnyOrder(201, 409);
+        assertThat(results.stream().filter(r -> r.getStatusCode().value() == 409).findFirst().orElseThrow()
+                .getBody()).containsOnlyKeys("code").containsEntry("code", "IDEMPOTENCY_KEY_REUSED");
+        conserved();
         assertThat(db.queryForObject("SELECT SUM(available) FROM stock", Integer.class)).isEqualTo(8);
     }
 
@@ -207,10 +210,10 @@ class InventoryIntegrationTest {
 
     @Test void postgresSettingsFailClosed() {
         var config = new PostgresConfig();
-        assertThatThrownBy(() -> config.postgresDataSource(55432, " "))
+        assertThatThrownBy(() -> config.postgresDataSource("127.0.0.1", "inventory_demo", "inventory_app", 55432, " "))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("INVENTORY_DB_PASSWORD");
         for (int port : List.of(0, 65536)) {
-            assertThatThrownBy(() -> config.postgresDataSource(port, "unused"))
+            assertThatThrownBy(() -> config.postgresDataSource("127.0.0.1", "inventory_demo", "inventory_app", port, "unused"))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("INVENTORY_DB_PORT");
         }
     }
@@ -276,6 +279,161 @@ class InventoryIntegrationTest {
     }
 
 
+    private void conserved() {
+        assertThat(db.queryForList("""
+                SELECT s.sku FROM stock s LEFT JOIN reservation r
+                ON s.sku=r.sku AND r.state IN ('HELD','CONFIRMED')
+                GROUP BY s.sku,s.available HAVING s.available+coalesce(sum(r.quantity),0)<>5
+                """, String.class)).isEmpty();
+    }
+
+    @Test void winnerOwnsKeyBeforeOtherSkuValidation() throws Exception {
+        db.update("INSERT INTO stock VALUES ('pen',5)");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            for (String sku : List.of("pen", "missing")) {
+                String key = "held-" + sku;
+                var gate = new CyclicBarrier(2);
+                // The creation clock is sampled after deduction, before insertion.
+                clock.gate.set(gate);
+                var first = pool.submit(() -> hold(key, "notebook", 2, 60));
+                gate.await(5, TimeUnit.SECONDS);
+                var second = pool.submit(() -> hold(key, sku, 6, 60));
+                var field = InventoryService.class.getDeclaredField("STRIPES");
+                field.setAccessible(true);
+                var locks = (java.util.concurrent.locks.ReentrantLock[]) field.get(null);
+                var lock = locks[key.hashCode() & (locks.length - 1)];
+                try {
+                    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (!lock.hasQueuedThreads() && !second.isDone() && System.nanoTime() < end) Thread.sleep(2);
+                    assertThat(lock.hasQueuedThreads()).isTrue();
+                } finally {
+                    gate.await(5, TimeUnit.SECONDS);
+                }
+                assertThat(first.get(5, TimeUnit.SECONDS).getStatusCode().value()).isEqualTo(201);
+                var conflict = second.get(5, TimeUnit.SECONDS);
+                assertThat(conflict.getStatusCode().value()).isEqualTo(409);
+                assertThat(conflict.getBody()).containsEntry("code", "IDEMPOTENCY_KEY_REUSED");
+                conserved();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test void competingInsertOutsideKeyLockRollsBackDeduction() throws Exception {
+        db.update("INSERT INTO stock VALUES ('pen',5)");
+        var gate = new CyclicBarrier(2);
+        clock.gate.set(gate);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var loser = pool.submit(() -> hold("external", "notebook", 2, 60));
+            gate.await(5, TimeUnit.SECONDS);
+            // Simulate a writer that ignores the application lock after our deduction.
+            try {
+                db.update("UPDATE stock SET available=4 WHERE sku='pen'");
+                db.update("INSERT INTO reservation VALUES (?, 'external', 'pen', 1, 60, 'HELD', ?)",
+                        UUID.randomUUID(), clock.instant().plusSeconds(60).atOffset(ZoneOffset.UTC));
+            } finally {
+                gate.await(5, TimeUnit.SECONDS);
+            }
+            var response = loser.get(5, TimeUnit.SECONDS);
+            assertThat(response.getStatusCode().value()).isEqualTo(409);
+            assertThat(response.getBody()).containsEntry("code", "IDEMPOTENCY_KEY_REUSED");
+            assertThat(stock()).isEqualTo(5);
+            conserved();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test void fiveWayDeadlineRace() throws Exception {
+        for (int i = 0; i < 50; i++) {
+            String key = "deadline-" + i;
+            String id = id(hold(key, "notebook", 1, 1));
+            clock.advance(1);
+            var results = race(5, n -> switch (n) {
+                case 0 -> { service.expireBatch(); yield service.read(UUID.fromString(id)).state().name(); }
+                case 1, 2 -> {
+                    var response = post(id, n == 1 ? "confirm" : "cancel");
+                    assertThat(response.getStatusCode().value()).isEqualTo(409);
+                    assertThat(response.getBody()).containsEntry("code", "RESERVATION_EXPIRED");
+                    yield "EXPIRED";
+                }
+                default -> {
+                    var response = n == 3 ? http.getForEntity("/api/reservations/" + id, Map.class)
+                            : hold(key, "notebook", 1, 1);
+                    assertThat(response.getStatusCode().value()).isEqualTo(200);
+                    assertThat(id(response)).isEqualTo(id);
+                    yield response.getBody().get("state");
+                }
+            });
+            assertThat(results).containsOnly("EXPIRED");
+            assertThat(stock()).isEqualTo(5);
+            conserved();
+        }
+    }
+
+    @Test void lockedSnapshotsRemainReadable() throws Exception {
+        String id = id(hold("snapshot", "notebook", 1, 60));
+        for (String state : List.of("HELD", "CONFIRMED")) {
+            if (state.equals("CONFIRMED")) post(id, "confirm");
+            try (var connection = db.getDataSource().getConnection()) {
+                connection.setAutoCommit(false);
+                try (var statement = connection.createStatement()) {
+                    statement.executeQuery("SELECT * FROM reservation FOR UPDATE").close();
+                    var read = http.getForEntity("/api/reservations/" + id, Map.class);
+                    var retry = hold("snapshot", "notebook", 1, 60);
+                    for (var response : List.of(read, retry)) {
+                        assertThat(response.getStatusCode().value()).isEqualTo(200);
+                        assertThat(response.getBody()).containsEntry("state", state);
+                    }
+                } finally {
+                    connection.rollback();
+                }
+            }
+        }
+    }
+
+    @Test void lockedStockDoesNotAbortSweep() throws Exception {
+        db.update("INSERT INTO stock VALUES ('pen',5)");
+        hold("blocked", "notebook", 1, 1);
+        hold("free", "pen", 1, 2);
+        clock.advance(2);
+        try (var connection = db.getDataSource().getConnection()) {
+            connection.setAutoCommit(false);
+            try (var statement = connection.createStatement()) {
+                statement.executeQuery("SELECT * FROM stock WHERE sku='notebook' FOR UPDATE").close();
+                service.expireBatch();
+                assertThat(service.stock("pen").available()).isEqualTo(5);
+                assertThat(stock()).isEqualTo(4);
+                conserved();
+            } finally {
+                connection.rollback();
+            }
+        }
+        service.expireBatch();
+        assertThat(stock()).isEqualTo(5);
+    }
+
+    @Test void protocolErrorsUseSingleCode() {
+        for (String sku : List.of(".", "..")) {
+            var response = hold("bad", sku, 1, 5);
+            assertThat(response.getStatusCode().value()).isEqualTo(400);
+            assertThat(response.getBody()).containsEntry("code", "INVALID_RESERVATION");
+        }
+        var headers = new HttpHeaders();
+        headers.set("Idempotency-Key", "unsupported");
+        headers.setContentType(MediaType.TEXT_PLAIN);
+        var invalid = http.postForEntity("/api/reservations", new HttpEntity<>("{}", headers), Map.class);
+        var delete = http.exchange("/api/reservations", HttpMethod.DELETE, HttpEntity.EMPTY, Map.class);
+        var missing = http.getForEntity("/api/missing", Map.class);
+        assertThat(invalid.getStatusCode().value()).isEqualTo(415);
+        assertThat(delete.getStatusCode().value()).isEqualTo(405);
+        assertThat(missing.getStatusCode().value()).isEqualTo(404);
+        for (var response : List.of(invalid, delete, missing)) assertThat(response.getBody()).containsOnlyKeys("code");
+    }
+
     private int stock() { return (int) http.getForObject("/api/stock/notebook", Map.class).get("available"); }
     private String id(ResponseEntity<Map> r) { return (String) r.getBody().get("id"); }
 
@@ -322,6 +480,18 @@ class InventoryIntegrationTest {
         void advance(long seconds) { now.updateAndGet(t -> t.plusSeconds(seconds)); }
         @Override public ZoneId getZone() { return ZoneOffset.UTC; }
         @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
-        @Override public Instant instant() { return now.get(); }
+        final AtomicReference<CyclicBarrier> gate = new AtomicReference<>();
+        @Override public Instant instant() {
+            var barrier = gate.getAndSet(null);
+            if (barrier != null) {
+                try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    barrier.await(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            }
+            return now.get();
+        }
     }
 }
