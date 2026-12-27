@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -17,6 +17,9 @@ jobs:
       - name: Exercise two JVMs against a disposable PostgreSQL 17 cluster
         run: |
           if [ ! -x /usr/lib/postgresql/17/bin/initdb ]; then
+            curl -fsSL --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /tmp/pgdg.asc
+            sudo install -m 644 /tmp/pgdg.asc /usr/share/keyrings/pgdg.asc
+            echo 'deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/pgdg.list
             sudo apt-get update
             sudo apt-get install -y postgresql-17 postgresql-client-17
           fi
