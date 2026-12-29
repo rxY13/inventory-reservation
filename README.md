@@ -1,19 +1,39 @@
 # 库存预占服务 · Inventory Reservation
 
-**5 件库存，两个服务实例，最后 1 件只能被一个请求预占。** 这个 Java 后端练习项目把下单拆成预占、确认和释放三个动作。你可以在本机复现客户端没收到回复、多人同时下单、超时任务重复执行时的库存变化。
+[![GitHub Actions](https://github.com/rxY13/inventory-reservation/actions/workflows/verify.yml/badge.svg?branch=fix%2Fgemini-audit-20261227&event=push)](https://github.com/rxY13/inventory-reservation/actions/workflows/verify.yml?query=branch%3Afix%2Fgemini-audit-20261227)
 
-Java 17 · Spring Boot 3.5 · JDBC · H2 · PostgreSQL 17 · Flyway
+下单预占后，客户端可能丢失响应，用户可能取消，后台也可能同时回收库存。服务把这些请求收敛到同一笔预占，让重试找回原结果，让库存只归还一次。
 
-[复验结论](evidence/RELEASE.md) · [快速运行](#快速运行) · [手动调用 API](#手动调用-api) · [H2 测试记录](evidence/H2.md) · [双实例验证记录](evidence/POSTGRES.md) · [面试练习](INTERVIEW.md)
+Java 17 · Spring Boot 3.5 · JDBC · Flyway · H2 / PostgreSQL 17
 
-| 本机实验 | 实际观察 |
-| --- | --- |
-| H2，12 个不同请求各抢 1 件 | 只有 5 笔预占成功，另外 7 个请求返回 409，可售量为 0 |
-| PostgreSQL，两个进程用相同提交键各请求 4 件 | 一个 201、一个 200。两个响应 ID 相同，数据库只有一条记录，可售量从 5 变为 1 |
-| PostgreSQL，两个不同提交键争最后 1 件 | 一方 201，另一方 409，失败方没有预占记录 |
-| PostgreSQL，超时归还后再观察两轮双实例扫描 | 共观察到 4 个后续扫描事务，可售量一直为 1 |
+[快速运行](#快速运行) · [API 示例](#手动调用-api) · [双实例验证](evidence/POSTGRES.md) · [压测报告](docs/BENCHMARK.md)
 
-这些数字来自合成数据下的正确性实验。没有测吞吐量。项目使用 AI 辅助实现和验证。
+## 一笔预占的生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> HELD : 条件扣减并写入预占
+    HELD --> CONFIRMED : 到期前确认
+    HELD --> CANCELLED : 主动取消并归还
+    HELD --> EXPIRED : 到期复查并归还
+```
+
+- **创建时先锁提交键，再锁商品行。** PostgreSQL 的事务级咨询锁让跨实例、跨商品的同键请求先复查参数。相同参数返回原 ID，参数冲突返回 409。
+- **结束时先锁预占行，再处理库存。** 只有 `HELD` 可以转入终态。批量回收按商品排序加锁，用 `SKIP LOCKED` 跳过忙行，状态与归还量一起提交。
+
+## 本机实测
+
+Windows 11 · i7-12650H · JDK 21 · 单 JVM · PostgreSQL 17.12
+
+| 场景 | 观测结果 | 一致性核对 |
+|---|---|---|
+| 64 线程争抢 128 件 | 472.75 请求/秒，P95 224.22 ms | 128 成功、128 拒绝，超卖和负库存均为 0 |
+| 两种商品共用一个提交键 | 64 次请求，1 次创建 | 31 次重放、32 次冲突，仅扣 1 件 |
+| 5,000 笔到期预占 | 13.73 秒，含写入和轮询 | 全部过期，归还 5,000 件 |
+
+吞吐包含业务拒绝。以上为同机短测，双实例竞争另见[验证记录](evidence/POSTGRES.md)。项目使用 AI 辅助实现和验证。
+
+构建后将 PostgreSQL 17 的服务端与客户端工具加入 PATH，执行 `python -X utf8 scripts/benchmark.py`。[查看采样方法与完整命令](docs/BENCHMARK.md)。
 
 **仅限可信本机演示。** 默认监听 `127.0.0.1:8081`，请使用合成数据，禁止将服务暴露到公网或转发端口。这里没有登录、预占归属校验或限流。能连接服务的客户端只要知道预占 ID，就可以查询并尝试确认或取消。提交键也不用于证明身份。反复创建预占会占用库存并积累记录。外部配置可以覆盖监听地址和数据源，优先使用下方隔离脚本。手动运行前先检查 Spring 配置，避免连接业务库。
 
